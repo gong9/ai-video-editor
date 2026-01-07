@@ -39,8 +39,6 @@ class Settings(BaseSettings):
     # OpenAI
     openai_api_key: str = ""
     openai_api_base: str | None = None
-
-    # Whisper
     whisper_model: str = "whisper-1"
 
     # FFmpeg
@@ -51,4 +49,3 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Get cached settings instance."""
     return Settings()
-

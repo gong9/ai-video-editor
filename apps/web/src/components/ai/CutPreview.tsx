@@ -24,24 +24,33 @@ export function CutPreview({ onPreviewSegment }: CutPreviewProps) {
   const handleExport = async () => {
     if (!videoId) return;
     setExporting(true);
-    try {
-      const { job_id } = await api.exportVideo(videoId, cuts);
-      const checkStatus = async () => {
-        const status = await api.getExportStatus(job_id);
-        if (status.status === 'completed' && status.url) {
-          setExportUrl(status.url);
-          setExporting(false);
-        } else if (status.status === 'failed') {
-          throw new Error(status.error || 'Export failed');
-        } else {
-          setTimeout(checkStatus, 1500);
-        }
-      };
-      checkStatus();
-    } catch (err) {
-      console.error('Export failed:', err);
-      setExporting(false);
-    }
+    
+    // 使用 SSE 流式导出，不会超时
+    api.exportVideoStream(videoId, cuts, 'mp4', {
+      onProgress: (stage, message, percent) => {
+        console.log(`[Export] ${stage}: ${message} ${percent ?? ''}%`);
+      },
+      onResult: (result) => {
+        // 导出完成后获取下载 URL
+        const checkStatus = async () => {
+          const status = await api.getExportStatus(result.job_id);
+          if (status.status === 'completed' && status.url) {
+            setExportUrl(status.url);
+            setExporting(false);
+          } else if (status.status === 'failed') {
+            console.error('Export failed:', status.error);
+            setExporting(false);
+          } else {
+            setTimeout(checkStatus, 1000);
+          }
+        };
+        checkStatus();
+      },
+      onError: (error) => {
+        console.error('Export failed:', error);
+        setExporting(false);
+      },
+    });
   };
 
   const handlePreview = (index: number) => {
@@ -161,40 +170,34 @@ export function CutPreview({ onPreviewSegment }: CutPreviewProps) {
       </div>
 
       {/* Export Button */}
-      <div className="flex-shrink-0 mt-3">
-        {exportUrl ? (
+      <div className="flex-shrink-0 mt-3 space-y-2">
+        {exportUrl && (
           <a
             href={exportUrl}
             download
+            onClick={() => setTimeout(() => setExportUrl(null), 100)}
             className="w-full py-2.5 rounded-lg font-medium text-sm bg-accent-success text-canvas flex items-center justify-center gap-2 hover:brightness-110 transition-all"
           >
             <CheckCircle2 className="w-4 h-4" />
             下载视频
           </a>
-        ) : (
+        )}
+        {!exporting && (
           <button
             onClick={handleExport}
-            disabled={exporting}
-            className={`
-              w-full py-2.5 rounded-lg font-medium text-sm flex items-center justify-center gap-2
-              transition-all
-              ${exporting
-                ? 'bg-canvas text-text-muted'
-                : 'bg-gradient-to-r from-accent-secondary to-[#ffcc00] text-canvas hover:brightness-110'
-              }
-            `}
+            className="w-full py-2.5 rounded-lg font-medium text-sm flex items-center justify-center gap-2 transition-all bg-gradient-to-r from-accent-secondary to-[#ffcc00] text-canvas hover:brightness-110"
           >
-            {exporting ? (
-              <>
-                <div className="w-4 h-4 border-2 border-text-muted/30 border-t-accent-secondary rounded-full animate-spin" />
-                导出中...
-              </>
-            ) : (
-              <>
-                <Download className="w-4 h-4" />
-                导出视频
-              </>
-            )}
+            <Download className="w-4 h-4" />
+            {exportUrl ? '重新导出' : '下载视频'}
+          </button>
+        )}
+        {exporting && (
+          <button
+            disabled
+            className="w-full py-2.5 rounded-lg font-medium text-sm flex items-center justify-center gap-2 bg-canvas text-text-muted"
+          >
+            <div className="w-4 h-4 border-2 border-text-muted/30 border-t-accent-secondary rounded-full animate-spin" />
+            导出中...
           </button>
         )}
       </div>

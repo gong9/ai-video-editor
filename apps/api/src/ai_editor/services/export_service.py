@@ -84,10 +84,19 @@ class ExportService:
         cuts: list[CutSegment],
         quality: str,
     ) -> None:
-        """Process the export job."""
+        """Process the export job.
+        
+        Args:
+            job_id: Unique job identifier
+            video_path: Source video path
+            output_path: Output file path
+            cuts: List of cut segments to export
+            quality: Quality preset ("low", "medium", "high")
+        """
         _jobs[job_id] = ExportStatus(job_id=job_id, status="processing", progress=10)
+        logger.info(f"Starting export job {job_id} with quality={quality}, {len(cuts)} cuts")
 
-        # Extract segments
+        # Extract segments with re-encoding for precise cuts and quality control
         segment_paths = []
         for i, cut in enumerate(cuts):
             segment_path = self.output_dir / f"{job_id}_seg{i}.mp4"
@@ -96,14 +105,21 @@ class ExportService:
                 output_path=str(segment_path),
                 start=cut.start,
                 end=cut.end,
+                quality=quality,      # Pass quality setting
+                reencode=True,        # Enable re-encoding for better quality
             )
             segment_paths.append(str(segment_path))
             progress = 10 + int((i + 1) / len(cuts) * 70)
             _jobs[job_id] = ExportStatus(job_id=job_id, status="processing", progress=progress)
 
-        # Concatenate segments
+        # Concatenate segments (stream copy since segments are already re-encoded with same params)
         _jobs[job_id] = ExportStatus(job_id=job_id, status="processing", progress=85)
-        await self.ffmpeg.concat_segments(segment_paths, str(output_path))
+        await self.ffmpeg.concat_segments(
+            segment_paths,
+            str(output_path),
+            quality=quality,
+            reencode=False,  # Stream copy since segments already have consistent encoding
+        )
 
         # Cleanup temp segments
         for seg_path in segment_paths:

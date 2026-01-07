@@ -34,6 +34,7 @@ export function AIPanel() {
     setProgress('转录中...');
 
     try {
+      // 1. 转录
       await new Promise<void>((resolve, reject) => {
         cancelRef.current = api.transcribeStream(videoId, {
           onProgress: (_, message) => setProgress(message),
@@ -45,8 +46,24 @@ export function AIPanel() {
         });
       });
 
-      const result = await api.generateCuts(videoId, targetDuration, style);
-      setCuts(result.cuts);
+      // 2. AI 剪辑（SSE 流式，不会超时）
+      await new Promise<void>((resolve, reject) => {
+        cancelRef.current = api.generateCutsStream(
+          videoId,
+          targetDuration,
+          style,
+          undefined,
+          {
+            onProgress: (_, message) => setProgress(message),
+            onResult: (result) => {
+              setCuts(result.cuts);
+              resolve();
+            },
+            onError: (error) => reject(new Error(error)),
+          }
+        );
+      });
+
       setProgress('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI 处理失败');

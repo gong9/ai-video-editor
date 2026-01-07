@@ -7,7 +7,7 @@ from pathlib import Path
 from ai_editor.config import get_settings
 from ai_editor.core.exceptions import NotFoundError, ProcessingError
 from ai_editor.schemas import TranscribeResponse, TranscriptSegment
-from ai_editor.integrations.whisper import WhisperClient
+from ai_editor.integrations.asr import get_asr_client
 from ai_editor.services.video_service import VideoService
 
 logger = logging.getLogger(__name__)
@@ -18,7 +18,7 @@ class TranscribeService:
 
     def __init__(self) -> None:
         self.settings = get_settings()
-        self.whisper = WhisperClient()
+        self.asr_client = get_asr_client()
         self.video_service = VideoService()
         self.cache_dir = self.settings.upload_dir / "transcripts"
         self.cache_dir.mkdir(exist_ok=True)
@@ -44,10 +44,9 @@ class TranscribeService:
             raise NotFoundError(f"Video not found: {video_id}")
 
         # Transcribe
-        logger.info("  🎙️  调用 Whisper API 进行语音识别...")
-        logger.info(f"  🔗 API Base: {self.whisper.base_url}")
+        logger.info(f"  🎙️  调用 Whisper API 进行语音识别...")
         try:
-            result = await self.whisper.transcribe(str(video_path))
+            result = await self.asr_client.transcribe(str(video_path))
             logger.info(f"  ✅ 转录成功: {len(result.get('segments', []))} 个片段")
         except Exception as e:
             logger.error(f"  ❌ 转录失败: {e}")

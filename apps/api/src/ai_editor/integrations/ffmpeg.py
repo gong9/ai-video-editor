@@ -21,6 +21,7 @@ def _get_ffmpeg_exe() -> str:
     # Fallback to imageio-ffmpeg bundled binary
     try:
         import imageio_ffmpeg
+
         return imageio_ffmpeg.get_ffmpeg_exe()
     except ImportError:
         return "ffmpeg"
@@ -38,6 +39,13 @@ def _get_ffprobe_exe() -> str:
 
 class FFmpegClient:
     """FFmpeg command wrapper."""
+
+    # Quality presets: CRF values for H.264 (lower = better quality, larger file)
+    QUALITY_PRESETS = {
+        "low": {"crf": "28", "preset": "fast"},
+        "medium": {"crf": "23", "preset": "medium"},
+        "high": {"crf": "18", "preset": "slow"},
+    }
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -58,7 +66,7 @@ class FFmpegClient:
             result = await self._get_video_info_ffprobe(video_path)
             if result:
                 return result
-        
+
         # Fallback to ffmpeg
         return await self._get_video_info_ffmpeg(video_path)
 
@@ -66,8 +74,10 @@ class FFmpegClient:
         """Get video metadata using ffprobe."""
         cmd = [
             self.ffprobe,
-            "-v", "quiet",
-            "-print_format", "json",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
             "-show_format",
             "-show_streams",
             video_path,
@@ -105,13 +115,8 @@ class FFmpegClient:
     async def _get_video_info_ffmpeg(self, video_path: str) -> dict[str, Any]:
         """Get video metadata using ffmpeg (fallback when ffprobe unavailable)."""
         import re
-        
-        cmd = [
-            self.ffmpeg,
-            "-i", video_path,
-            "-f", "null",
-            "-"
-        ]
+
+        cmd = [self.ffmpeg, "-i", video_path, "-f", "null", "-"]
 
         try:
             process = await asyncio.create_subprocess_exec(
@@ -120,28 +125,30 @@ class FFmpegClient:
                 stderr=asyncio.subprocess.PIPE,
             )
             _, stderr = await process.communicate()
-            
+
             output = stderr.decode()
             result: dict[str, Any] = {}
-            
+
             # Parse duration: "Duration: 00:01:30.50"
             duration_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", output)
             if duration_match:
                 hours, minutes, seconds = duration_match.groups()
-                result["duration"] = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-            
+                result["duration"] = (
+                    int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                )
+
             # Parse video stream resolution: "1920x1080" or "1920x1080 [SAR" etc.
             # Look for pattern like "1920x1080" where both numbers are reasonable (100-9999)
             resolution_match = re.search(r"(\d{3,4})x(\d{3,4})", output)
             if resolution_match:
                 result["width"] = int(resolution_match.group(1))
                 result["height"] = int(resolution_match.group(2))
-            
+
             # Parse fps
             fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", output)
             if fps_match:
                 result["fps"] = float(fps_match.group(1))
-            
+
             logger.info(f"Got video info via ffmpeg: {result}")
             return result
         except Exception as e:
@@ -154,17 +161,95 @@ class FFmpegClient:
         output_path: str,
         start: str,
         end: str,
+        quality: str = "medium",
+        reencode: bool = True,
     ) -> None:
-        """Cut a segment from video."""
-        cmd = [
-            self.ffmpeg,
-            "-y",
-            "-i", input_path,
-            "-ss", start,
-            "-to", end,
-            "-c", "copy",
-            output_path,
-        ]
+        """Cut a segment from video with optional re-encoding.
+
+        Args:
+            input_path: Source video path
+            output_path: Output segment path
+            start: Start timestamp (e.g., "00:00:10" or "10.5")
+            end: End timestamp
+            quality: Quality preset ("low", "medium", "high")
+            reencode: If True, re-encode for precise cuts and quality control.
+                      If False, use stream copy (fast but imprecise at non-keyframes).
+        """
+        preset = self.QUALITY_PRESETS.get(quality, self.QUALITY_PRESETS["medium"])
+
+        # Calculate duration from start and end timestamps
+        duration = self._calculate_duration(start, end)
+
+        # 淡入淡出时长（秒）
+        fade_duration = 0.3
+
+        if reencode:
+            # Re-encode mode: precise cuts with quality control
+            # 添加音视频淡入淡出效果
+            video_filter = f"fade=t=in:st=0:d={fade_duration},fade=t=out:st={duration - fade_duration}:d={fade_duration}"
+            audio_filter = f"afade=t=in:st=0:d={fade_duration},afade=t=out:st={duration - fade_duration}:d={fade_duration}"
+
+            cmd = [
+                self.ffmpeg,
+                "-y",
+                "-ss",
+                start,  # Fast seek to start position
+                "-i",
+                input_path,
+                "-t",
+                str(duration),  # Duration in seconds
+                # 视频滤镜：淡入淡出
+                "-vf",
+                video_filter,
+                # 音频滤镜：淡入淡出
+                "-af",
+                audio_filter,
+                # Video encoding settings
+                "-c:v",
+                "libx264",  # H.264 encoder
+                "-crf",
+                preset["crf"],  # Quality (18=high, 23=medium, 28=low)
+                "-preset",
+                preset["preset"],
+                "-profile:v",
+                "high",  # H.264 profile for compatibility
+                "-pix_fmt",
+                "yuv420p",  # Pixel format for wide compatibility
+                # Audio encoding settings
+                "-c:a",
+                "aac",  # AAC audio codec
+                "-b:a",
+                "192k",  # Audio bitrate
+                "-ar",
+                "48000",  # Audio sample rate
+                # Additional options
+                "-movflags",
+                "+faststart",  # Enable fast start for web playback
+                "-avoid_negative_ts",
+                "make_zero",
+                output_path,
+            ]
+        else:
+            # Stream copy mode: fast but may have issues at non-keyframes
+            cmd = [
+                self.ffmpeg,
+                "-y",
+                "-ss",
+                start,
+                "-i",
+                input_path,
+                "-t",
+                str(duration),  # Duration in seconds
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                output_path,
+            ]
+
+        logger.info(
+            f"Cutting segment with {'re-encode' if reencode else 'stream copy'}: {start} - {end}"
+        )
 
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -178,14 +263,31 @@ class FFmpegClient:
 
         logger.info(f"Cut segment: {start} - {end} -> {output_path}")
 
-    async def concat_segments(self, segment_paths: list[str], output_path: str) -> None:
-        """Concatenate video segments."""
+    async def concat_segments(
+        self,
+        segment_paths: list[str],
+        output_path: str,
+        quality: str = "medium",
+        reencode: bool = False,
+    ) -> None:
+        """Concatenate video segments.
+
+        Args:
+            segment_paths: List of segment file paths to concatenate
+            output_path: Output file path
+            quality: Quality preset for re-encoding ("low", "medium", "high")
+            reencode: If True, re-encode during concatenation (slower but ensures consistency).
+                      If False, use stream copy (fast, works well when segments have same encoding).
+        """
         if not segment_paths:
             raise ValueError("No segments to concatenate")
 
         if len(segment_paths) == 1:
             # Just copy single file
-            Path(segment_paths[0]).rename(output_path)
+            import shutil
+
+            shutil.copy2(segment_paths[0], output_path)
+            logger.info(f"Single segment copied to {output_path}")
             return
 
         # Create concat file with absolute paths
@@ -195,15 +297,63 @@ class FFmpegClient:
         concat_content = "\n".join(f"file '{p}'" for p in abs_paths)
         concat_file.write_text(concat_content)
 
-        cmd = [
-            self.ffmpeg,
-            "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(concat_file),
-            "-c", "copy",
-            output_path,
-        ]
+        preset = self.QUALITY_PRESETS.get(quality, self.QUALITY_PRESETS["medium"])
+
+        if reencode:
+            # Re-encode mode: ensures consistent output quality
+            cmd = [
+                self.ffmpeg,
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_file),
+                # Video encoding
+                "-c:v",
+                "libx264",
+                "-crf",
+                preset["crf"],
+                "-preset",
+                preset["preset"],
+                "-profile:v",
+                "high",
+                "-pix_fmt",
+                "yuv420p",
+                # Audio encoding
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                # Additional options
+                "-movflags",
+                "+faststart",
+                output_path,
+            ]
+        else:
+            # Stream copy mode: fast concatenation for pre-encoded segments
+            cmd = [
+                self.ffmpeg,
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_file),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                output_path,
+            ]
+
+        logger.info(
+            f"Concatenating {len(segment_paths)} segments with {'re-encode' if reencode else 'stream copy'}"
+        )
 
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -231,3 +381,21 @@ class FFmpegClient:
         except (ValueError, ZeroDivisionError):
             return None
 
+    @staticmethod
+    def _timestamp_to_seconds(timestamp: str) -> float:
+        """Convert timestamp (HH:MM:SS or seconds) to float seconds."""
+        if ":" in timestamp:
+            parts = timestamp.split(":")
+            if len(parts) == 3:
+                h, m, s = parts
+                return int(h) * 3600 + int(m) * 60 + float(s)
+            elif len(parts) == 2:
+                m, s = parts
+                return int(m) * 60 + float(s)
+        return float(timestamp)
+
+    def _calculate_duration(self, start: str, end: str) -> float:
+        """Calculate duration between two timestamps in seconds."""
+        start_sec = self._timestamp_to_seconds(start)
+        end_sec = self._timestamp_to_seconds(end)
+        return max(0, end_sec - start_sec)

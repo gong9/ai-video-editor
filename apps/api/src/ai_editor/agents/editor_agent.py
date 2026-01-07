@@ -1,27 +1,53 @@
-"""Editor agent using Deep Agents."""
+"""Video editor agent using DeepAgents framework."""
 
-import json
 import logging
+import uuid
 from typing import Literal
 
-from langchain_openai import ChatOpenAI
+from deepagents import create_deep_agent
+from langchain.chat_models import init_chat_model
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.store.memory import InMemoryStore
 
 from ai_editor.config import get_settings
 from ai_editor.schemas import TranscribeResponse, CutSegment
-from ai_editor.agents.prompts import EDITOR_SYSTEM_PROMPT, ANALYZER_PROMPT
+from ai_editor.agents.prompts import EDITOR_SYSTEM_PROMPT
+from ai_editor.agents.tools import analyze_transcript, score_segments, select_cuts
 
 logger = logging.getLogger(__name__)
 
 
 class EditorAgent:
-    """AI-powered video editor agent."""
+    """AI-powered video editor agent using DeepAgents."""
+
+    _checkpointer = None
+    _store = None
 
     def __init__(self) -> None:
         self.settings = get_settings()
-        self.model = ChatOpenAI(
-            model="gpt-4o",
+
+        if EditorAgent._checkpointer is None:
+            EditorAgent._checkpointer = MemorySaver()
+            logger.info("  [init] MemorySaver initialized")
+
+        if EditorAgent._store is None:
+            EditorAgent._store = InMemoryStore()
+            logger.info("  [init] InMemoryStore initialized")
+
+        self.model = init_chat_model(
+            "openai:gpt-4o",
             api_key=self.settings.openai_api_key,
             base_url=self.settings.openai_api_base,
+        )
+
+        self.agent = create_deep_agent(
+            model=self.model,
+            tools=[analyze_transcript, score_segments, select_cuts],
+            system_prompt=EDITOR_SYSTEM_PROMPT,
+            checkpointer=EditorAgent._checkpointer,
+            store=EditorAgent._store,
+            debug=self.settings.debug,
+            name="video_editor_agent",
         )
 
     async def generate_cuts(
@@ -30,134 +56,127 @@ class EditorAgent:
         target_seconds: int,
         style: Literal["highlights", "summary", "compact"] = "highlights",
         instructions: str | None = None,
+        thread_id: str | None = None,
     ) -> list[CutSegment]:
-        """Generate cut suggestions based on transcript."""
-        logger.info("=" * 50)
-        logger.info("🎬 [EditorAgent] 开始生成剪辑片段")
-        logger.info(f"  📊 参数: target_seconds={target_seconds}, style={style}")
-        logger.info(f"  📝 转录片段数: {len(transcript.segments)}")
-        logger.info(f"  ⏱️  视频总时长: {transcript.duration}秒")
-        if instructions:
-            logger.info(f"  💡 用户指令: {instructions}")
+        """使用 DeepAgent 生成剪辑方案。"""
+        if thread_id is None:
+            thread_id = str(uuid.uuid4())
 
-        # Format transcript for the prompt
-        transcript_text = self._format_transcript(transcript)
-        logger.info(f"  📄 格式化转录文本: {len(transcript_text)} 字符")
-
-        # Build prompt
-        user_prompt = ANALYZER_PROMPT.format(
-            transcript=transcript_text,
-            target_seconds=target_seconds,
-            style=style,
-            instructions=f"额外要求：{instructions}" if instructions else "",
+        logger.info("=" * 60)
+        logger.info("[EditorAgent] 开始生成剪辑片段")
+        logger.info(
+            f"  target={target_seconds}s, style={style}, segments={len(transcript.segments)}"
         )
+        logger.info(f"  duration={transcript.duration:.1f}s, thread={thread_id[:8]}")
 
-        # Call LLM
-        messages = [
-            {"role": "system", "content": EDITOR_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
+        transcript_text = self._format_transcript(transcript)
 
-        logger.info("🤖 [EditorAgent] 调用 LLM 分析视频内容...")
-        logger.info(f"  🔗 API Base: {self.settings.openai_api_base}")
-        logger.info(f"  🧠 Model: gpt-4o")
+        user_message = f"""请分析以下视频转录，生成剪辑方案。
 
-        try:
-            response = await self.model.ainvoke(messages)
-            content = response.content
-            logger.info("✅ [EditorAgent] LLM 响应成功")
-            logger.info(f"  📏 响应长度: {len(content)} 字符")
-            logger.debug(f"  📋 响应内容: {content[:500]}...")
-        except Exception as e:
-            logger.error(f"❌ [EditorAgent] LLM 调用失败: {e}")
-            raise
+## 转录文本
+{transcript_text}
 
-        # Parse response
-        logger.info("🔍 [EditorAgent] 解析 LLM 响应...")
-        cuts = self._parse_cuts(content)
-        logger.info(f"  ✂️  解析出 {len(cuts)} 个剪辑片段")
+## 要求
+- 目标时长: {target_seconds} 秒
+- 剪辑风格: {style}
+- 原视频时长: {transcript.duration} 秒
 
-        # Validate and adjust cuts
-        logger.info("🔧 [EditorAgent] 验证和调整剪辑片段...")
-        cuts = self._validate_cuts(cuts, transcript.duration, target_seconds)
-        logger.info(f"  ✅ 最终有效片段: {len(cuts)} 个")
+请按顺序调用工具：
+1. analyze_transcript(transcript=转录文本, style="{style}", target_duration={target_seconds}) - 分析内容，识别足够多的片段
+2. score_segments(segments=分析结果) - 评分
+3. select_cuts(scored_segments=评分结果, target_duration={target_seconds}, total_duration={transcript.duration}) - 选择片段
+
+重要：分析时要识别足够多的片段，使总时长能够达到 {target_seconds} 秒。
+"""
+        if instructions:
+            user_message += f"\n## 额外指令\n{instructions}\n"
+
+        logger.info("[EditorAgent] 调用 DeepAgent...")
+
+        config = {"configurable": {"thread_id": thread_id}}
+        step = 0
+        select_cuts_result = None
+        thinking_buffer = []  # 收集 LLM 输出
+
+        async for event in self.agent.astream_events(
+            {"messages": [{"role": "user", "content": user_message}]},
+            config=config,
+            version="v2",
+        ):
+            event_type = event.get("event", "")
+
+            if event_type == "on_chat_model_start":
+                step += 1
+                thinking_buffer = []
+                logger.info(f"  [{step}] thinking...")
+
+            elif event_type == "on_chat_model_stream":
+                chunk = event.get("data", {}).get("chunk", {})
+                if hasattr(chunk, "content") and chunk.content:
+                    thinking_buffer.append(chunk.content)
+
+            elif event_type == "on_chat_model_end":
+                # 显示思考摘要（第一行非空内容，最多 80 字符）
+                text = "".join(thinking_buffer).strip()
+                if text:
+                    first_line = text.split("\n")[0][:80]
+                    if first_line:
+                        logger.info(f"       => {first_line}")
+
+            elif event_type == "on_tool_start":
+                step += 1
+                tool_name = event.get("name", "")
+                logger.info(f"  [{step}] {tool_name}")
+
+            elif event_type == "on_tool_end":
+                tool_name = event.get("name", "")
+                output = event.get("data", {}).get("output", None)
+                if tool_name == "select_cuts" and output:
+                    if hasattr(output, "content"):
+                        select_cuts_result = output.content
+                    else:
+                        select_cuts_result = output
+
+        cuts = self._extract_from_tool_result(select_cuts_result)
+
+        logger.info(f"[EditorAgent] 完成: {len(cuts)} 个片段")
         for i, cut in enumerate(cuts):
-            logger.info(f"    [{i+1}] {cut.start} - {cut.end}: {cut.reason[:30]}...")
-
-        logger.info("🎬 [EditorAgent] 剪辑片段生成完成")
-        logger.info("=" * 50)
+            logger.info(f"  [{i+1}] {cut.start} - {cut.end} ({cut.score:.2f})")
+        logger.info("=" * 60)
 
         return cuts
 
     def _format_transcript(self, transcript: TranscribeResponse) -> str:
-        """Format transcript for the prompt."""
         lines = []
         for seg in transcript.segments:
             lines.append(f"[{seg.start} - {seg.end}] {seg.text}")
         return "\n".join(lines)
 
-    def _parse_cuts(self, content: str) -> list[CutSegment]:
-        """Parse LLM response to CutSegment list."""
-        # Try to extract JSON from response
-        try:
-            # Find JSON array in response
-            start = content.find("[")
-            end = content.rfind("]") + 1
-            if start >= 0 and end > start:
-                json_str = content[start:end]
-                data = json.loads(json_str)
-                return [CutSegment(**item) for item in data]
-        except (json.JSONDecodeError, ValueError) as e:
-            logger.warning(f"Failed to parse cuts: {e}")
+    def _extract_from_tool_result(self, tool_result) -> list[CutSegment]:
+        """从 select_cuts 工具结果中提取片段。"""
+        import json
 
-        # Return empty list if parsing fails
+        if tool_result is None:
+            logger.warning("select_cuts 未返回结果")
+            return []
+
+        # 如果是列表，直接用
+        if isinstance(tool_result, list):
+            try:
+                return [CutSegment(**item) for item in tool_result]
+            except Exception as e:
+                logger.warning(f"解析列表失败: {e}")
+
+        # 如果是字符串，解析 JSON
+        if isinstance(tool_result, str):
+            try:
+                start = tool_result.find("[")
+                end = tool_result.rfind("]") + 1
+                if start >= 0 and end > start:
+                    data = json.loads(tool_result[start:end])
+                    return [CutSegment(**item) for item in data]
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning(f"解析 JSON 失败: {e}")
+
+        logger.warning(f"未知结果类型: {type(tool_result)}")
         return []
-
-    def _validate_cuts(
-        self, cuts: list[CutSegment], total_duration: float, target_seconds: int
-    ) -> list[CutSegment]:
-        """Validate and adjust cuts."""
-        if not cuts:
-            # If no cuts, return the first portion of the video
-            return [
-                CutSegment(
-                    start="00:00:00",
-                    end=self._seconds_to_time(min(target_seconds, total_duration)),
-                    reason="默认片段",
-                    score=1.0,
-                )
-            ]
-
-        # Sort by start time
-        cuts.sort(key=lambda c: self._time_to_seconds(c.start))
-
-        # Remove overlaps
-        valid_cuts = []
-        for cut in cuts:
-            if not valid_cuts:
-                valid_cuts.append(cut)
-            else:
-                last_end = self._time_to_seconds(valid_cuts[-1].end)
-                curr_start = self._time_to_seconds(cut.start)
-                if curr_start >= last_end:
-                    valid_cuts.append(cut)
-
-        return valid_cuts
-
-    @staticmethod
-    def _time_to_seconds(time_str: str) -> float:
-        """Convert HH:MM:SS to seconds."""
-        parts = time_str.split(":")
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + int(parts[1])
-        return float(parts[0])
-
-    @staticmethod
-    def _seconds_to_time(seconds: float) -> str:
-        """Convert seconds to HH:MM:SS."""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
